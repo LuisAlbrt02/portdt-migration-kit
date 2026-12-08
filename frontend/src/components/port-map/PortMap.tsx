@@ -33,7 +33,7 @@ const MAX_NEAREST_POSITION_MS = 2 * 60_000;
 const MAX_HISTORICAL_POSITION_AGE_MS = 10 * 60_000;
 const DOCKED_TIME_MS = 5 * 60_000;
 const BOAT_HISTORY_HOURS = 24;
-const MAX_LIVE_POSITION_AGE_MS = 5 * 60_000;
+const MAX_LIVE_POSITION_AGE_MS = 15 * 60_000;
 type InitialDataKey = 'meters' | 'energy' | 'boats' | 'history' | 'geofence';
 type LoadState = 'loading' | 'ready' | 'error';
 const INITIAL_DATA_KEYS: InitialDataKey[] = ['meters', 'energy', 'boats', 'history', 'geofence'];
@@ -198,24 +198,17 @@ function findDataAtTime(
   });
 }
 
-function mapBoatForDisplay(boat: Boat): BoatMapItem | null {
+type BoatMetadata = Pick<BoatMapItem, 'id' | 'name' | 'length' | 'boatType'>;
+
+function mapBoatMetadata(boat: Boat): BoatMetadata | null {
   const raw = boat as unknown as BoatApiMapData;
   const id = Number(raw.deviceId ?? raw.device ?? raw.id);
-  if (raw.latitude == null || raw.longitude == null) return null;
-  const latitude = Number(raw.latitude);
-  const longitude = Number(raw.longitude);
-  if (![id, latitude, longitude].every(Number.isFinite)) return null;
-  const length = typeof raw.length === 'number' &&
-    Number.isFinite(raw.length) && raw.length > 0 ? raw.length : null;
+  if (!Number.isFinite(id)) return null;
   return {
     id,
     name: raw.name?.trim() || `Boat ${id}`,
-    latitude,
-    longitude,
-    length,
+    length: typeof raw.length === 'number' && Number.isFinite(raw.length) && raw.length > 0 ? raw.length : null,
     boatType: raw.boatType ?? null,
-    timestamp: raw.lastPositionAt || raw.timestamp,
-    isInsideGeofence: raw.insidePortZone ?? raw.isInsideGeofence ?? false,
   };
 }
 
@@ -377,7 +370,7 @@ function getBoatStatus(
 
 function getHistoricalBoats(
   history: BoatPosition[], selectedTime: Date,
-  liveBoats: BoatMapItem[], geofence: PortGeofence | null
+  liveBoats: BoatMetadata[], geofence: PortGeofence | null
 ): BoatMapItem[] {
   const target = selectedTime.getTime();
   const metadata = new Map(liveBoats.map(boat => [boat.id, boat]));
@@ -512,15 +505,17 @@ export default function PortMap() {
   const [energyData, setEnergyData] = useState<EnergyData[]>([]);
   const [selectedTime, setSelectedTime] = useState(new Date());
   const [isLiveMode, setIsLiveMode] = useState(true);
+  const [liveClock, setLiveClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isLiveMode) return;
+    setLiveClock(Date.now());
+    const interval = setInterval(() => setLiveClock(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [isLiveMode]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [metersLoading, setMetersLoading] = useState(true);
   const [energyLoading, setEnergyLoading] = useState(false);
   const [boats, setBoats] = useState<Boat[]>([]);
-  const [liveClock, setLiveClock] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setLiveClock(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
   const [boatHistory, setBoatHistory] = useState<BoatPosition[]>([]);
   const [geofence, setGeofence] = useState<PortGeofence | null>(null);
   const [selectedBoat, setSelectedBoat] = useState<BoatMapItem | null>(null);
@@ -805,18 +800,32 @@ export default function PortMap() {
       end: new Date(Math.max(...timestamps)),
     };
   }, [energyData]);
-  const boatMetadata = useMemo<BoatMapItem[]>(() =>
-    boats.map(mapBoatForDisplay).filter(
-      (boat): boat is BoatMapItem => boat !== null
+  const boatMetadata = useMemo<BoatMetadata[]>(() =>
+    boats.map(mapBoatMetadata).filter(
+      (boat): boat is BoatMetadata => boat !== null
     ), [boats]
   );
 
-  const liveBoats = useMemo(() => boatMetadata.filter(boat => {
-    if (!boat.timestamp) return false;
-    const timestamp = new Date(boat.timestamp).getTime();
-    const age = Math.max(liveClock, Date.now()) - timestamp;
-    return Number.isFinite(timestamp) && age >= 0 && age <= MAX_LIVE_POSITION_AGE_MS;
-  }), [boatMetadata, liveClock]);
+  const liveBoats = useMemo<BoatMapItem[]>(() => {
+    const latest = new Map<number, BoatPosition>();
+    const now = Math.max(liveClock, Date.now());
+    for (const position of boatHistory) {
+      const age = now - position.time;
+      if (!Number.isFinite(age) || age < 0 || age > MAX_LIVE_POSITION_AGE_MS) continue;
+      const current = latest.get(position.deviceId);
+      if (!current || position.time > current.time) latest.set(position.deviceId, position);
+    }
+    const metadata = new Map(boatMetadata.map(boat => [boat.id, boat]));
+    return [...latest.values()].map(position => ({
+      id: position.deviceId,
+      name: metadata.get(position.deviceId)?.name || `Boat ${position.deviceId}`,
+      length: metadata.get(position.deviceId)?.length ?? null,
+      boatType: metadata.get(position.deviceId)?.boatType ?? null,
+      latitude: position.latitude,
+      longitude: position.longitude,
+      timestamp: position.timestamp,
+    }));
+  }, [boatHistory, boatMetadata, liveClock]);
 
   const liveBoatsWithStatus = useMemo(() =>
   distributeBoatsAtQuays(liveBoats.map(boat => {
@@ -859,6 +868,9 @@ export default function PortMap() {
     });
   }, [isLiveMode, selectedTime, boatHistory, historicalBoats]);
   const displayedBoats = isLiveMode ? liveBoatsWithStatus : historicalBoats;
+  useEffect(() => {
+    setSelectedBoat(current => current ? displayedBoats.find(boat => boat.id === current.id) ?? null : null);
+  }, [displayedBoats]);
   useEffect(() => {
     setSelectedBoat(current => current
       ? displayedBoats.find(boat => boat.id === current.id) ?? null
@@ -970,6 +982,14 @@ export default function PortMap() {
                 {formatBoatDate(selectedBoat.arrival, t.dateLocale, t.notAvailable)}
               </span>
             </div>
+            {isLiveMode && (
+              <div className="flex items-center justify-between gap-5">
+                <span className="text-base text-slate-500">{t.lastRecord}</span>
+                <span className="text-right text-base font-semibold text-slate-900">
+                  {formatBoatDate(selectedBoat.timestamp, t.dateLocale, t.notAvailable)}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}
