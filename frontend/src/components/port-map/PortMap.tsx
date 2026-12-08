@@ -33,6 +33,7 @@ const MAX_NEAREST_POSITION_MS = 2 * 60_000;
 const MAX_HISTORICAL_POSITION_AGE_MS = 10 * 60_000;
 const DOCKED_TIME_MS = 5 * 60_000;
 const BOAT_HISTORY_HOURS = 24;
+const MAX_LIVE_POSITION_AGE_MS = 5 * 60_000;
 type InitialDataKey = 'meters' | 'energy' | 'boats' | 'history' | 'geofence';
 type LoadState = 'loading' | 'ready' | 'error';
 const INITIAL_DATA_KEYS: InitialDataKey[] = ['meters', 'energy', 'boats', 'history', 'geofence'];
@@ -213,7 +214,7 @@ function mapBoatForDisplay(boat: Boat): BoatMapItem | null {
     longitude,
     length,
     boatType: raw.boatType ?? null,
-    timestamp: raw.timestamp || raw.lastPositionAt,
+    timestamp: raw.lastPositionAt || raw.timestamp,
     isInsideGeofence: raw.insidePortZone ?? raw.isInsideGeofence ?? false,
   };
 }
@@ -515,6 +516,11 @@ export default function PortMap() {
   const [metersLoading, setMetersLoading] = useState(true);
   const [energyLoading, setEnergyLoading] = useState(false);
   const [boats, setBoats] = useState<Boat[]>([]);
+  const [liveClock, setLiveClock] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setLiveClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
   const [boatHistory, setBoatHistory] = useState<BoatPosition[]>([]);
   const [geofence, setGeofence] = useState<PortGeofence | null>(null);
   const [selectedBoat, setSelectedBoat] = useState<BoatMapItem | null>(null);
@@ -574,8 +580,8 @@ export default function PortMap() {
   }, [getAuthHeaders, handle401, markInitialData]);
   const loadEnergy = useCallback(async () => {
     const headers = getAuthHeaders();
-    if (!headers) return;
-    if (!meters.length) { markInitialData('energy', 'ready'); return; }
+    if (!headers) { setEnergyData([]); return; }
+    if (!meters.length) { setEnergyData([]); markInitialData('energy', 'ready'); return; }
     try {
       setEnergyLoading(true);
       const end = new Date();
@@ -597,14 +603,18 @@ export default function PortMap() {
 
       const response = await fetch(`${BACKEND_URL}/api/series/data_lake`, {
         method: 'POST',
+        cache: 'no-store',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (handle401(response.status)) return;
+      if (handle401(response.status)) { setEnergyData([]); return; }
       if (!response.ok) throw new Error(`Series API ${response.status}: ${(await response.text()).slice(0, 500)}`);
       const responseData = await response.json() as SeriesResponse | SeriesItem[];
-      const transformed = groupEnergyRecords(responseData, meters);
-      if (transformed.length) setEnergyData(transformed);
+      const transformed = groupEnergyRecords(responseData, meters).filter(item => {
+        const time = new Date(item.timestamp).getTime();
+        return time >= start.getTime() && time <= end.getTime();
+      });
+      setEnergyData(transformed);
       markInitialData('energy', 'ready');
       if (isLiveMode && transformed.length) {
         const latest = Math.max(
@@ -613,6 +623,7 @@ export default function PortMap() {
         setSelectedTime(new Date(latest));
       }
     } catch (error) {
+      setEnergyData([]);
       console.error('Energy request error:', error);
       markInitialData('energy', 'error');
     } finally {
@@ -621,12 +632,12 @@ export default function PortMap() {
   }, [getAuthHeaders, handle401, isLiveMode, meters, markInitialData]);
   const loadBoats = useCallback(async () => {
     const headers = getAuthHeaders();
-    if (!headers) return;
+    if (!headers) { setBoats([]); return; }
     try {
       const response = await fetch(`${BACKEND_URL}/api/boats`, {
         headers, cache: 'no-store',
       });
-      if (handle401(response.status)) return;
+      if (handle401(response.status)) { setBoats([]); return; }
       if (!response.ok) {
         const body = await response.text().catch(() => '');
         throw new Error(`Boats API ${response.status}: ${body}`);
@@ -636,6 +647,7 @@ export default function PortMap() {
       setBoats(Array.isArray(data.boats) ? data.boats : []);
       markInitialData('boats', 'ready');
     } catch (error) {
+      setBoats([]);
       markInitialData('boats', 'error');
       console.warn(
         '[MAP] Could not refresh boats:',
@@ -645,7 +657,7 @@ export default function PortMap() {
   }, [getAuthHeaders, handle401, markInitialData]);
   const loadBoatHistory = useCallback(async () => {
     const headers = getAuthHeaders();
-    if (!headers) return;
+    if (!headers) { setBoatHistory([]); return; }
     try {
       const end = new Date();
       const start = new Date(end.getTime() - BOAT_HISTORY_HOURS * 60 * 60 * 1000);
@@ -666,25 +678,20 @@ export default function PortMap() {
 
       const response = await fetch(`${BACKEND_URL}/api/series/data_lake`, {
         method: 'POST',
+        cache: 'no-store',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (handle401(response.status)) return;
+      if (handle401(response.status)) { setBoatHistory([]); return; }
       if (!response.ok) throw new Error(`Boat history API ${response.status}: ${(await response.text()).slice(0, 500)}`);
       const data = await response.json() as SeriesResponse | SeriesItem[];
-      const incoming = parseBoatHistory(data);
-      if (incoming.length) {
-        setBoatHistory(previous => {
-          const merged = new Map<string, BoatPosition>();
-          const cutoff = Date.now() - BOAT_HISTORY_HOURS * 60 * 60 * 1000;
-          for (const item of [...previous, ...incoming]) {
-            if (item.time >= cutoff) merged.set(`${item.deviceId}:${item.time}`, item);
-          }
-          return [...merged.values()].sort((a, b) => a.time - b.time);
-        });
-      } else console.warn('[MAP] Boat history returned no GPS positions; preserving existing history.');
+      const incoming = parseBoatHistory(data).filter(position =>
+        position.time >= start.getTime() && position.time <= end.getTime()
+      );
+      setBoatHistory(incoming);
       markInitialData('history', 'ready');
     } catch (error) {
+      setBoatHistory([]);
       console.error('Boat history request error:', error);
       markInitialData('history', 'error');
     }
@@ -798,17 +805,22 @@ export default function PortMap() {
       end: new Date(Math.max(...timestamps)),
     };
   }, [energyData]);
-  const liveBoats = useMemo<BoatMapItem[]>(() =>
+  const boatMetadata = useMemo<BoatMapItem[]>(() =>
     boats.map(mapBoatForDisplay).filter(
       (boat): boat is BoatMapItem => boat !== null
     ), [boats]
   );
 
+  const liveBoats = useMemo(() => boatMetadata.filter(boat => {
+    if (!boat.timestamp) return false;
+    const timestamp = new Date(boat.timestamp).getTime();
+    const age = Math.max(liveClock, Date.now()) - timestamp;
+    return Number.isFinite(timestamp) && age >= 0 && age <= MAX_LIVE_POSITION_AGE_MS;
+  }), [boatMetadata, liveClock]);
+
   const liveBoatsWithStatus = useMemo(() =>
   distributeBoatsAtQuays(liveBoats.map(boat => {
-    const timestamp = boat.timestamp
-      ? new Date(boat.timestamp).getTime()
-      : Date.now();
+    const timestamp = new Date(boat.timestamp!).getTime();
     const realLatitude = boat.latitude;
     const realLongitude = boat.longitude;
     const quay = getQuayForPoint(realLongitude, realLatitude);
@@ -832,8 +844,8 @@ export default function PortMap() {
   );
 
   const historicalBoats = useMemo(() =>
-    getHistoricalBoats(boatHistory, selectedTime, liveBoats, geofence),
-    [boatHistory, selectedTime, liveBoats, geofence]
+    getHistoricalBoats(boatHistory, selectedTime, boatMetadata, geofence),
+    [boatHistory, selectedTime, boatMetadata, geofence]
   );
 
   useEffect(() => {
@@ -847,6 +859,11 @@ export default function PortMap() {
     });
   }, [isLiveMode, selectedTime, boatHistory, historicalBoats]);
   const displayedBoats = isLiveMode ? liveBoatsWithStatus : historicalBoats;
+  useEffect(() => {
+    setSelectedBoat(current => current
+      ? displayedBoats.find(boat => boat.id === current.id) ?? null
+      : null);
+  }, [displayedBoats]);
   const layers = useMemo(() => {
     const geofenceLayer = createGeofenceLayer(geofence);
     return [
